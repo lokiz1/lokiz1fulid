@@ -1,0 +1,863 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D LED Matrix Fluid</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background: radial-gradient(circle at center, #0a0510, #000000);
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            user-select: none;
+            -webkit-user-select: none;
+            touch-action: none;
+        }
+        #ui {
+            position: absolute;
+            top: 40px;
+            left: 40px;
+            pointer-events: none;
+            z-index: 10;
+        }
+        h1 {
+            font-size: 32px;
+            letter-spacing: 4px;
+            text-transform: uppercase;
+            margin: 0 0 10px 0;
+            color: #00ffff;
+            text-shadow: 0 0 15px rgba(0, 255, 255, 0.7);
+            font-weight: 800;
+        }
+        p {
+            font-size: 16px;
+            color: #ff00ff;
+            margin: 0;
+            font-weight: 400;
+            letter-spacing: 1px;
+        }
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #00ffff;
+            font-size: 20px;
+            text-transform: uppercase;
+            letter-spacing: 4px;
+            pointer-events: none;
+            transition: opacity 0.5s ease;
+        }
+
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+        }
+    </style>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.149.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="loading">Initializing Matrix...</div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+
+        // Wait to hide loading UI
+        setTimeout(() => {
+            const el = document.getElementById('loading');
+            if(el) el.style.opacity = '0';
+        }, 800);
+
+        // --- DEVICE DETECTION FOR PERFORMANCE ---
+        const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) || window.innerWidth < 800;
+
+        // --- PHYSICS CONFIGURATION ---
+        const actualN = isMobile ? 1200 : 3500; // Number of "pixels/drops" in fluid
+        const boxSize = 10;   // The physics boundary extends from -10 to +10 (relative to local space)
+        const radius = 0.5;   // Physical radius of a particle
+        const diam = radius * 2;
+        const step = 1.0;     // Quantization step for "pixel" look
+
+        // --- ARRAYS FOR PHYSICS (Local Space Simulation) ---
+        const pos = new Float32Array(actualN * 3);
+        const old_pos = new Float32Array(actualN * 3);
+        const vel = new Float32Array(actualN * 3);
+        
+        // Target arrays for the "Assemble" animation
+        const target_pos = new Float32Array(actualN * 3);
+        const start_pos = new Float32Array(actualN * 3);
+
+        // Generate procedural pixel shapes: Circle, Triangle, Square (Cube outline)
+        function generateShape(overrideType = -1) {
+            let pts = [];
+            const type = overrideType === -1 ? Math.floor(Math.random() * 3) : overrideType; // 0: Circle, 1: Triangle, 2: Square
+            const scale = 5 + Math.floor(Math.random() * 5); // Random size
+            
+            if (type === 0) { // Circle
+                const r = scale;
+                for(let y=-r; y<=r; y++) {
+                    for(let x=-r; x<=r; x++) {
+                        if (x*x + y*y <= r*r) pts.push({x: x, y: y});
+                    }
+                }
+            } else if (type === 1) { // Triangle
+                const h = scale * 2;
+                for(let y=0; y<h; y++) {
+                    let w = Math.floor((y / h) * scale * 1.5);
+                    for(let x=-w; x<=w; x++) {
+                        pts.push({x: x, y: y - h/2});
+                    }
+                }
+            } else { // Square/Cube Outline
+                const s = scale;
+                for(let y=-s; y<=s; y++) {
+                    for(let x=-s; x<=s; x++) {
+                        // Only add edges to make it a hollow frame
+                        if(Math.abs(x) === s || Math.abs(y) === s) {
+                            pts.push({x: x, y: y});
+                        }
+                    }
+                }
+            }
+            return pts;
+        }
+
+        // Target arrays for the "Assemble" animation
+        // Removed as requested
+
+        for(let i=0; i<actualN; i++) {
+            // Spawn the entire particle set as a pre-existing liquid bath!
+            pos[i*3+0] = (Math.random()-0.5) * 16;
+            pos[i*3+1] = (Math.random()-0.5) * 6 - 7.0; 
+            pos[i*3+2] = (Math.random()-0.5) * 16;
+            
+            vel[i*3+0] = 0; vel[i*3+1] = 0; vel[i*3+2] = 0;
+            old_pos[i*3+0] = pos[i*3+0];
+            old_pos[i*3+1] = pos[i*3+1];
+            old_pos[i*3+2] = pos[i*3+2];
+        }
+
+        let simActive = true;
+
+        // Buffer structures for fast spatial hash
+        const gridSize = 60; // Grid dimensions expanded to handle wider text bounds
+
+        const cellSize = diam; 
+        const head = new Int32Array(gridSize * gridSize * gridSize);
+        const next = new Int32Array(actualN);
+
+        const localGravity = new THREE.Vector3();
+        const downVector = new THREE.Vector3(0, -1, 0);
+
+        // --- SCENE SETUP ---
+        const scene = new THREE.Scene();
+        // Fixed fog density - previous 0.012 was too thick for some devices
+        scene.fog = new THREE.FogExp2(0x0a0510, 0.007);
+
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 1, 1000);
+        camera.position.set(0, 0, 50);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, powerPreference: "high-performance" });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(isMobile ? 1 : Math.min(window.devicePixelRatio, 2)); // Save framing rate on weak GPUs
+        document.body.appendChild(renderer.domElement);
+
+        // Wait to hide loading UI
+        setTimeout(() => {
+            const el = document.getElementById('loading');
+            if(el) el.style.opacity = '0';
+        }, 1200);
+
+        // Lights
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.8);
+        scene.add(ambientLight);
+
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+        dirLight.position.set(20, 40, 30);
+        scene.add(dirLight);
+        
+        const ptLight = new THREE.PointLight(0xffffff, 1.5, 60);
+        scene.add(ptLight); // attach to world center
+
+        // Post-processing: Bloom for glowing LEDs
+        const renderScene = new RenderPass(scene, camera);
+        const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+        bloomPass.threshold = 0.0; // Ensure everything glows correctly
+        bloomPass.strength = 1.2;
+        bloomPass.radius = 0.8;
+
+        const composer = new EffectComposer(renderer);
+        composer.addPass(renderScene);
+        composer.addPass(bloomPass);
+
+        // --- CUBE CONTAINER ---
+        // This group acts as the physical bounding box. We rotate this dynamically!
+        const cube = new THREE.Group();
+        scene.add(cube);
+
+        // Outer transparent "glass" box for visual boundaries
+        const boundGeom = new THREE.BoxGeometry(boxSize * 2.1, boxSize * 2.1, boxSize * 2.1);
+        const glassMat = new THREE.MeshStandardMaterial({
+            color: 0x220000,
+            metalness: 0.5,
+            roughness: 0.2,
+            opacity: 0.15,
+            transparent: true,
+            depthWrite: false,
+            side: THREE.BackSide // BackSide looks better for containers
+        });
+        const glassMesh = new THREE.Mesh(boundGeom, glassMat);
+        cube.add(glassMesh);
+
+        // Matrix frame / scaffolding for the high-tech look
+        const edgeGeom = new THREE.EdgesGeometry(boundGeom);
+        const edgeMat = new THREE.LineBasicMaterial({ color: 0x00ffff, transparent: true, opacity: 0.35 });
+        const wireframe = new THREE.LineSegments(edgeGeom, edgeMat);
+        cube.add(wireframe);
+
+        // Add internal grid helper for "LED Panel" vibe on faces
+        const gridGeom = new THREE.BoxGeometry(boxSize * 2.1, boxSize * 2.1, boxSize * 2.1, 8, 8, 8);
+        const gridEdges = new THREE.EdgesGeometry(gridGeom);
+        const gridMat = new THREE.LineBasicMaterial({ color: 0xff00ff, transparent: true, opacity: 0.12 });
+        const gridLines = new THREE.LineSegments(gridEdges, gridMat);
+        cube.add(gridLines);
+
+        // --- INSTANCED PIXELS ---
+        // Single geometry: cubic "pixels" (reduce size to show edge gaps clearly)
+        const pixelGeom = new THREE.BoxGeometry(step * 0.72, step * 0.72, step * 0.72);
+        
+        const pixelMat = new THREE.MeshStandardMaterial({
+            color: 0xffffff, // White base color so instance colors show through
+            roughness: 0.2,
+            metalness: 0.5
+        });
+
+        const instancedMesh = new THREE.InstancedMesh(pixelGeom, pixelMat, actualN);
+        instancedMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        instancedMesh.frustumCulled = false; // Prevent culling issues with dynamic instances
+        
+        // Randomize colors for each pixel instance
+        const tempColor = new THREE.Color();
+        for (let i = 0; i < actualN; i++) {
+            // Fluid pool random cyberpunk colors
+            tempColor.setHSL(Math.random(), 1.0, 0.5);
+            // By scaling up by 1.2, we trigger the Bloom pass to glow them intensely
+            // without blowing them out into an unrecognizable blob of light.
+            tempColor.multiplyScalar(1.2);
+            instancedMesh.setColorAt(i, tempColor);
+        }
+        instancedMesh.instanceColor.needsUpdate = true;
+        
+        cube.add(instancedMesh);
+
+        // --- CUBE CONTROLLER GUI ---
+        const params = {
+            pixelSize: 0.72,
+            pixelShape: 'Cube',
+            rotationSpeed: 1.0,
+            randomize: () => {
+                const shapes = ['Cube', 'Sphere', 'Triangle', 'Octahedron', 'Dodecahedron', 'Donut', 'Cone', 'Cylinder'];
+                params.pixelShape = shapes[Math.floor(Math.random() * shapes.length)];
+                params.pixelSize = 0.4 + Math.random() * 0.8;
+                params.rotationSpeed = 0.5 + Math.random() * 2.0;
+                gui.controllersRecursive().forEach(c => c.updateDisplay());
+                updatePixelGeometry();
+            }
+        };
+
+        const gui = new GUI({ title: 'Cube Controller' });
+        gui.add(params, 'pixelSize', 0.2, 1.5, 0.05).name('Pixel Size').onChange(updatePixelGeometry);
+        gui.add(params, 'pixelShape', ['Cube', 'Sphere', 'Triangle', 'Octahedron', 'Dodecahedron', 'Donut', 'Cone', 'Cylinder']).name('Pixel Shape').onChange(updatePixelGeometry);
+        gui.add(params, 'rotationSpeed', 0.0, 4.0, 0.1).name('Rotation Speed');
+        gui.add(params, 'randomize').name('Randomize!');
+
+        function updatePixelGeometry() {
+            let s = step * params.pixelSize;
+            let newGeom;
+            if (params.pixelShape === 'Sphere') {
+                newGeom = new THREE.IcosahedronGeometry(s * 0.6, 1);
+            } else if (params.pixelShape === 'Triangle') {
+                newGeom = new THREE.TetrahedronGeometry(s * 0.75);
+            } else if (params.pixelShape === 'Octahedron') {
+                newGeom = new THREE.OctahedronGeometry(s * 0.6);
+            } else if (params.pixelShape === 'Dodecahedron') {
+                newGeom = new THREE.DodecahedronGeometry(s * 0.6);
+            } else if (params.pixelShape === 'Donut') {
+                newGeom = new THREE.TorusGeometry(s * 0.4, s * 0.15, 8, 12);
+            } else if (params.pixelShape === 'Cone') {
+                newGeom = new THREE.ConeGeometry(s * 0.5, s, 16);
+            } else if (params.pixelShape === 'Cylinder') {
+                newGeom = new THREE.CylinderGeometry(s * 0.4, s * 0.4, s, 12);
+            } else {
+                newGeom = new THREE.BoxGeometry(s, s, s);
+            }
+            
+            instancedMesh.geometry.dispose();
+            instancedMesh.geometry = newGeom;
+            
+            if (typeof bgCubes !== 'undefined') {
+                bgCubes.forEach(bgGroup => {
+                    bgGroup.children.forEach(c => {
+                        if (c.isInstancedMesh) c.geometry = newGeom;
+                    });
+                });
+            }
+        }
+
+        // --- CYBERPUNK BACKGROUND & EXTRA CUBES ---
+        // (Floor grid removed as requested)
+
+        // --- MILKY WAY BACKGROUND ---
+        const starsGeom = new THREE.BufferGeometry();
+        const starsN = isMobile ? 1500 : 6000;
+        const starPos = new Float32Array(starsN * 3);
+        const starColors = new Float32Array(starsN * 3);
+        const sColor = new THREE.Color();
+        for(let i=0; i<starsN; i++) {
+            let r = 80 + Math.random() * 200;
+            let theta = 2 * Math.PI * Math.random();
+            let phi = Math.acos(2 * Math.random() - 1);
+            
+            // Concentrate along a band (galactic plane)
+            if(Math.random() < 0.7) {
+                phi = (Math.PI / 2) + (Math.random() - 0.5) * 0.4;
+            }
+
+            starPos[i*3] = r * Math.sin(phi) * Math.cos(theta);
+            starPos[i*3+1] = r * Math.cos(phi);
+            starPos[i*3+2] = r * Math.sin(phi) * Math.sin(theta);
+
+            // Mix of cool space colors (cyan, blue, purple, magenta)
+            let hue = 0.5 + Math.random() * 0.35; 
+            sColor.setHSL(hue, 0.8, 0.5 + Math.random() * 0.5);
+            sColor.multiplyScalar(1.5); // Boost for Bloom
+            starColors[i*3] = sColor.r;
+            starColors[i*3+1] = sColor.g;
+            starColors[i*3+2] = sColor.b;
+        }
+        starsGeom.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+        starsGeom.setAttribute('color', new THREE.BufferAttribute(starColors, 3));
+        const starsMat = new THREE.PointsMaterial({
+            size: 1.5,
+            vertexColors: true,
+            transparent: true,
+            opacity: 1.0,
+            sizeAttenuation: true
+        });
+        const starField = new THREE.Points(starsGeom, starsMat);
+        starField.rotation.x = Math.PI / 6; // Tilt the milky way
+        starField.rotation.z = Math.PI / 8;
+        scene.add(starField);
+
+        // --- TRANSPARENT BACKGROUND CLOUDS ---
+        // Dynamically create a soft glowing sphere texture using canvas 2D
+        const cloudCanvas = document.createElement('canvas');
+        cloudCanvas.width = 128;
+        cloudCanvas.height = 128;
+        const ctx = cloudCanvas.getContext('2d');
+        const gradient = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+        gradient.addColorStop(0, 'rgba(255, 255, 255, 1)');
+        gradient.addColorStop(0.3, 'rgba(255, 255, 255, 0.6)');
+        gradient.addColorStop(0.7, 'rgba(255, 255, 255, 0.1)');
+        gradient.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = gradient;
+        ctx.fillRect(0, 0, 128, 128);
+
+        const cloudTex = new THREE.CanvasTexture(cloudCanvas);
+        const cloudGeo = new THREE.BufferGeometry();
+        const cloudCount = isMobile ? 80 : 300;
+        const cloudPos = new Float32Array(cloudCount * 3);
+        const cloudColors = new Float32Array(cloudCount * 3);
+        const cpC = new THREE.Color();
+        
+        for(let i=0; i<cloudCount; i++) {
+            cloudPos[i*3] = (Math.random() - 0.5) * 500;
+            cloudPos[i*3+1] = (Math.random() - 0.5) * 150 - 20; 
+            cloudPos[i*3+2] = (Math.random() - 0.5) * 200 - 150; 
+            
+            // Random mix of neon pinks, purples, and cyans
+            cpC.setHSL(0.5 + Math.random() * 0.4, 0.8, 0.5);
+            cloudColors[i*3] = cpC.r;
+            cloudColors[i*3+1] = cpC.g;
+            cloudColors[i*3+2] = cpC.b;
+        }
+        cloudGeo.setAttribute('position', new THREE.BufferAttribute(cloudPos, 3));
+        cloudGeo.setAttribute('color', new THREE.BufferAttribute(cloudColors, 3));
+        
+        const cloudMat = new THREE.PointsMaterial({
+            size: 150,
+            map: cloudTex,
+            transparent: true,
+            opacity: 0.1, // very soft/transparent
+            depthWrite: false,
+            vertexColors: true,
+            blending: THREE.AdditiveBlending
+        });
+        const cloudField = new THREE.Points(cloudGeo, cloudMat);
+        scene.add(cloudField);
+
+        // --- HEAVY FOG CLOUDS (ATMOSPHERIC LAYER) ---
+        const fogGeo = new THREE.BufferGeometry();
+        const fogCount = isMobile ? 30 : 100;
+        const fogPos = new Float32Array(fogCount * 3);
+        const fogColors = new Float32Array(fogCount * 3);
+        const fC = new THREE.Color();
+        
+        for(let i=0; i<fogCount; i++) {
+            fogPos[i*3] = (Math.random() - 0.5) * 800;
+            fogPos[i*3+1] = (Math.random() - 0.5) * 200; 
+            fogPos[i*3+2] = (Math.random() - 0.5) * 400 - 100; 
+            
+            // Deeper purples and blues for heavy fog
+            fC.setHSL(0.6 + Math.random() * 0.2, 0.5, 0.3);
+            fogColors[i*3] = fC.r;
+            fogColors[i*3+1] = fC.g;
+            fogColors[i*3+2] = fC.b;
+        }
+        fogGeo.setAttribute('position', new THREE.BufferAttribute(fogPos, 3));
+        fogGeo.setAttribute('color', new THREE.BufferAttribute(fogColors, 3));
+        
+        const fogMat = new THREE.PointsMaterial({
+            size: 350, // Massive clouds
+            map: cloudTex,
+            transparent: true,
+            opacity: 0.05, // Extremely subtle
+            depthWrite: false,
+            vertexColors: true,
+            blending: THREE.AdditiveBlending
+        });
+        const fogField = new THREE.Points(fogGeo, fogMat);
+        scene.add(fogField);
+
+        const bgCubes = [];
+        function createBgCube(x, y, z, scale, shapeType) {
+            const bgGroup = new THREE.Group();
+            bgGroup.position.set(x, y, z);
+            bgGroup.scale.set(scale, scale, scale);
+            bgGroup.userData.baseScale = scale;
+            scene.add(bgGroup);
+
+            // Wireframes
+            const bGeom = new THREE.BoxGeometry(boxSize * 2.1, boxSize * 2.1, boxSize * 2.1);
+            const edgeM = new THREE.LineBasicMaterial({ color: 0xff00ff, transparent: true, opacity: 0.2 });
+            bgGroup.add(new THREE.LineSegments(new THREE.EdgesGeometry(bGeom), edgeM));
+
+            // Procedural shape specifically for this background cube
+            const localPts = generateShape(shapeType);
+            const layers = 3;
+            const bgN = localPts.length * layers;
+
+            // Static Instanced Mesh for BG
+            const bgIMesh = new THREE.InstancedMesh(pixelGeom, pixelMat, bgN);
+            bgIMesh.frustumCulled = false;
+            
+            const tempC = new THREE.Color();
+            const dummy2 = new THREE.Object3D();
+            const localHue = Math.random();
+
+            for(let i = 0; i < bgN; i++) {
+                tempC.setHSL(localHue, 1.0, 0.5);
+                tempC.multiplyScalar(1.2); 
+                bgIMesh.setColorAt(i, tempC);
+                
+                let pt = localPts[i % localPts.length];
+                let layer = Math.floor(i / localPts.length);
+
+                dummy2.position.set(
+                    pt.x * 1.0, 
+                    -pt.y * 1.0, 
+                    (layer - 1) * 1.5
+                );
+                
+                // Snap to grid
+                dummy2.position.x = Math.round(dummy2.position.x / step) * step;
+                dummy2.position.y = Math.round(dummy2.position.y / step) * step;
+                dummy2.position.z = Math.round(dummy2.position.z / step) * step;
+                
+                dummy2.updateMatrix();
+                bgIMesh.setMatrixAt(i, dummy2.matrix);
+            }
+            bgIMesh.instanceColor.needsUpdate = true;
+            bgGroup.add(bgIMesh);
+            bgCubes.push(bgGroup);
+        }
+
+        // --- FLOATING CAT PIXEL ART ---
+        const floatingCats = [];
+        const catArt = [
+            "  #       #  ",
+            " ###     ### ",
+            " ########### ",
+            " ###     ### ", // Big hollow eyes
+            " ########### ",
+            "  ### # ###  ", // Little nose pixel
+            "   #######   "
+        ];
+        
+        let catPts = [];
+        for(let r=0; r<catArt.length; r++) {
+            for(let c=0; c<catArt[r].length; c++) {
+                if(catArt[r][c] === '#') {
+                    catPts.push({x: c - catArt[r].length/2, y: -(r - catArt.length/2)});
+                }
+            }
+        }
+        
+        for (let cIdx = 0; cIdx < 6; cIdx++) {
+            const catGroup = new THREE.Group();
+            const catIMesh = new THREE.InstancedMesh(pixelGeom, pixelMat, catPts.length);
+            catIMesh.frustumCulled = false;
+            
+            // Give every cat a totally random, cute neon color
+            let hue = Math.random();
+            const catColor = new THREE.Color().setHSL(hue, 1.0, 0.65).multiplyScalar(1.5); 
+            
+            const catDummy = new THREE.Object3D();
+            for(let i=0; i<catPts.length; i++) {
+                catIMesh.setColorAt(i, catColor);
+                catDummy.position.set(catPts[i].x * step, catPts[i].y * step, 0);
+                catDummy.updateMatrix();
+                catIMesh.setMatrixAt(i, catDummy.matrix);
+            }
+            catIMesh.instanceColor.needsUpdate = true;
+            catGroup.add(catIMesh);
+            
+            // Randomize flight paths per-cat
+            catGroup.userData = {
+                orbitRadius: 25 + Math.random() * 40, 
+                speed: 0.4 + Math.random() * 1.5,
+                yOffset: (Math.random() - 0.5) * 50,
+                phase: Math.random() * Math.PI * 2,
+                bobSpeed: 1.0 + Math.random() * 3.0
+            };
+            
+            scene.add(catGroup);
+            floatingCats.push(catGroup);
+        }
+
+        // Spawn one of each! Brought significantly closer to camera! (0=Circle, 1=Triangle, 2=Square)
+        createBgCube(-25, 12, -30, 0.35, 0); 
+        createBgCube(30, -5, -40, 0.4, 1);
+        createBgCube(10, 25, -45, 0.45, 2);
+
+        // --- ROTATION EVENTS ---
+        let isDragging = false;
+        let autoRotate = true;
+        let previousMouse = {x: 0, y: 0};
+        let rotVelocity = {x: 0, y: 0};
+
+        const container = window;
+        container.addEventListener('pointerdown', (e) => {
+            isDragging = true;
+            autoRotate = false;
+            previousMouse = {x: e.clientX, y: e.clientY};
+            rotVelocity = {x: 0, y: 0};
+        });
+        
+        container.addEventListener('pointermove', (e) => {
+            if (isDragging) {
+                let dx = e.clientX - previousMouse.x;
+                let dy = e.clientY - previousMouse.y;
+                rotVelocity = {x: dx, y: dy};
+                rotateCube(dx, dy);
+                previousMouse = {x: e.clientX, y: e.clientY};
+            }
+        });
+        
+        container.addEventListener('pointerup', () => { isDragging = false; });
+        container.addEventListener('pointerleave', () => { isDragging = false; });
+        
+        // Touch events specifically for smooth mobile interaction
+        container.addEventListener('touchstart', (e) => {
+            if(e.touches.length > 0) {
+                isDragging = true;
+                autoRotate = false;
+                previousMouse = {x: e.touches[0].clientX, y: e.touches[0].clientY};
+                rotVelocity = {x: 0, y: 0};
+            }
+        }, {passive: false});
+
+        container.addEventListener('touchmove', (e) => {
+            if(isDragging && e.touches.length > 0) {
+                let dx = e.touches[0].clientX - previousMouse.x;
+                let dy = e.touches[0].clientY - previousMouse.y;
+                rotVelocity = {x: dx, y: dy};
+                rotateCube(dx, dy);
+                previousMouse = {x: e.touches[0].clientX, y: e.touches[0].clientY};
+            }
+        }, {passive: false});
+
+        container.addEventListener('touchend', () => { isDragging = false; });
+
+        function rotateCube(dx, dy) {
+            // Pre-multiply quaternion so dragging feels natural (world axes)
+            let q = new THREE.Quaternion();
+            q.setFromAxisAngle(new THREE.Vector3(1, 0, 0), dy * 0.005);
+            cube.quaternion.premultiply(q);
+            q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), dx * 0.005);
+            cube.quaternion.premultiply(q);
+        }
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // --- PBD PHYSICS SOLVER ---
+        function updateFluid(dt) {
+            // Safety clamp on timestep
+            if (dt > 0.033) dt = 0.033;
+            
+            // Transform world gravity down vector into cube's local space
+            localGravity.copy(downVector);
+            localGravity.applyQuaternion(cube.quaternion.clone().invert());
+            localGravity.multiplyScalar(simActive ? 35.0 : 0.0); // Gravity scale
+
+            let gx = localGravity.x * dt;
+            let gy = localGravity.y * dt;
+            let gz = localGravity.z * dt;
+            
+            // 1. Prediction step (Euler integration)
+            for(let i=0; i<actualN; i++) {
+                vel[i*3+0] += gx;
+                vel[i*3+1] += gy;
+                vel[i*3+2] += gz;
+                
+                old_pos[i*3+0] = pos[i*3+0];
+                old_pos[i*3+1] = pos[i*3+1];
+                old_pos[i*3+2] = pos[i*3+2];
+                
+                pos[i*3+0] += vel[i*3+0] * dt;
+                pos[i*3+1] += vel[i*3+1] * dt;
+                pos[i*3+2] += vel[i*3+2] * dt;
+            }
+            
+            // 2. Build Spatial Hash
+            head.fill(-1);
+            for(let i=0; i<actualN; i++) {
+                // Ensure array index within bounds, padding guarantees positive indices
+                let ix = Math.floor((pos[i*3+0] + 30) / cellSize);
+                let iy = Math.floor((pos[i*3+1] + 30) / cellSize);
+                let iz = Math.floor((pos[i*3+2] + 30) / cellSize);
+                
+                if (ix<0) ix=0; else if (ix>=gridSize) ix=gridSize-1;
+                if (iy<0) iy=0; else if (iy>=gridSize) iy=gridSize-1;
+                if (iz<0) iz=0; else if (iz>=gridSize) iz=gridSize-1;
+                
+                let cellIdx = ix + iy * gridSize + iz * gridSize * gridSize;
+                next[i] = head[cellIdx];
+                head[cellIdx] = i;
+            }
+            
+            // 3. Resolve Constraints
+            const stiffness = 0.8; 
+            const b = boxSize - radius; // Boundary limit
+            
+            if (simActive) {
+                const iters = isMobile ? 2 : 3;
+                for(let iter=0; iter<iters; iter++) { // 3 constraint iterations for stability
+                    for(let i=0; i<actualN; i++) {
+                        let px = pos[i*3+0];
+                        let py = pos[i*3+1];
+                        let pz = pos[i*3+2];
+                        
+                        let ix = Math.floor((px + 30) / cellSize);
+                        let iy = Math.floor((py + 30) / cellSize);
+                        let iz = Math.floor((pz + 30) / cellSize);
+                        
+                        // Search neighboring 3x3x3 cells
+                        for(let dx=-1; dx<=1; dx++) {
+                            let nx = ix + dx; if(nx<0 || nx>=gridSize) continue;
+                            for(let dy=-1; dy<=1; dy++) {
+                                let ny = iy + dy; if(ny<0 || ny>=gridSize) continue;
+                                for(let dz=-1; dz<=1; dz++) {
+                                    let nz = iz + dz; if(nz<0 || nz>=gridSize) continue;
+                                    
+                                    let cellIdx = nx + ny*gridSize + nz*gridSize*gridSize;
+                                    let j = head[cellIdx];
+                                    
+                                    while(j !== -1) {
+                                        if(i < j) { // Only process pairs once
+                                            let mx = pos[j*3+0], my = pos[j*3+1], mz = pos[j*3+2];
+                                            let vx = px - mx;
+                                            let vy = py - my;
+                                            let vz = pz - mz;
+                                            let distSq = vx*vx + vy*vy + vz*vz;
+                                            
+                                            if(distSq < diam*diam && distSq > 0.000001) {
+                                                let dist = Math.sqrt(distSq);
+                                                let overlap = diam - dist;
+                                                // Apply symmetric push force
+                                                let push = (overlap * stiffness * 0.5) / dist;
+                                                
+                                                vx *= push; vy *= push; vz *= push;
+                                                
+                                                px += vx; py += vy; pz += vz;
+                                                pos[i*3+0] = px; pos[i*3+1] = py; pos[i*3+2] = pz;
+                                                
+                                                pos[j*3+0] -= vx; pos[j*3+1] -= vy; pos[j*3+2] -= vz;
+                                            }
+                                        }
+                                        j = next[j];
+                                    }
+                                }
+                            }
+                        }
+                        
+                        // Boundary enforcement (One-way ceiling so they can enter from the top!)
+                        if(px < -b) pos[i*3+0] = -b; else if(px > b) pos[i*3+0] = b;
+                        if(py < -b) pos[i*3+1] = -b; else if(py > b && old_pos[i*3+1] <= b) pos[i*3+1] = b;
+                        if(pz < -b) pos[i*3+2] = -b; else if(pz > b) pos[i*3+2] = b;
+                    }
+                }
+            }
+            
+            // 4. Update Velocities
+            for(let i=0; i<actualN; i++) {
+                let vx = (pos[i*3+0] - old_pos[i*3+0]) / dt;
+                let vy = (pos[i*3+1] - old_pos[i*3+1]) / dt;
+                let vz = (pos[i*3+2] - old_pos[i*3+2]) / dt;
+                
+                let wallDamping = 0.6;
+                let fluidDamping = 0.999;
+                
+                // If touching bounds, dampen tangential and negate normal velocity
+                let hitWall = false;
+                if(pos[i*3+0] <= -b || pos[i*3+0] >= b) { vx *= -wallDamping; hitWall = true; }
+                if(pos[i*3+1] <= -b) { vy *= -wallDamping; hitWall = true; }
+                else if(pos[i*3+1] >= b && old_pos[i*3+1] <= b) { vy *= -wallDamping; hitWall = true; } // top ceiling hit from inside
+                if(pos[i*3+2] <= -b || pos[i*3+2] >= b) { vz *= -wallDamping; hitWall = true; }
+                
+                if(hitWall) {
+                    vx *= 0.9; vy *= 0.9; vz *= 0.9;
+                } else {
+                    vx *= fluidDamping; vy *= fluidDamping; vz *= fluidDamping;
+                }
+                
+                vel[i*3+0] = vx;
+                vel[i*3+1] = vy;
+                vel[i*3+2] = vz;
+            }
+        }
+
+        // --- MAIN RENDER LOOP ---
+        const dummy = new THREE.Object3D();
+        const clock = new THREE.Clock();
+
+        function animate() {
+            requestAnimationFrame(animate);
+            let dt = clock.getDelta();
+            let timeElapsed = clock.getElapsedTime();
+            
+            // Slowly rotate the Milky Way
+            if (typeof starField !== 'undefined') {
+                starField.rotation.y += 0.0004;
+            }
+
+            // Slowly drift transparent background clouds
+            if (typeof cloudField !== 'undefined') {
+                cloudField.rotation.y -= 0.0008; 
+            }
+            if (typeof fogField !== 'undefined') {
+                fogField.rotation.y += 0.0003; // Drift big fog slowly in other direction
+                // Slight pulsing transparency
+                fogField.material.opacity = 0.03 + Math.sin(timeElapsed * 0.5) * 0.02;
+            }
+
+            // Rotate and pulse background cubes
+            bgCubes.forEach((bg, idx) => {
+                let q = new THREE.Quaternion();
+                q.setFromAxisAngle(new THREE.Vector3(1, 0, 0), (idx+1) * 0.002);
+                bg.quaternion.premultiply(q);
+                q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), (idx+1) * 0.003);
+                bg.quaternion.premultiply(q);
+                
+                let s = bg.userData.baseScale * (1.0 + 0.3 * Math.sin(timeElapsed * 2.0 + idx));
+                bg.scale.set(s, s, s);
+            });
+            
+            // --- FLOATING CAT ANIMATION ---
+            if (typeof floatingCats !== 'undefined') {
+                floatingCats.forEach(catGroup => {
+                    let d = catGroup.userData;
+                    let t = timeElapsed * d.speed + d.phase;
+                    
+                    // Flies in a big circle around the scene
+                    catGroup.position.x = Math.sin(t) * d.orbitRadius;
+                    catGroup.position.z = Math.cos(t) * d.orbitRadius - 20; 
+                    catGroup.position.y = Math.sin(t * d.bobSpeed) * 8 + d.yOffset; // Bobs up and down individually
+                    
+                    // Face the camera roughly but spin slightly
+                    catGroup.rotation.y = Math.sin(t * 1.5) * 0.4;
+                    catGroup.rotation.z = Math.sin(t * 3.0) * 0.1;
+                    
+                    // "Come and go" scaling (fades out completely then back in softly)
+                    let scalePulse = 0.5 + Math.sin(t * 0.7) * 0.55; 
+                    if (scalePulse < 0.001) scalePulse = 0.001; 
+                    catGroup.scale.set(scalePulse, scalePulse, scalePulse);
+
+                    // Dynamically sync the cat's pixel shapes if the GUI changes them
+                    if (catGroup.children[0].geometry !== instancedMesh.geometry) {
+                        catGroup.children[0].geometry = instancedMesh.geometry;
+                    }
+                });
+            }
+
+            // Inertia or auto-rotate
+            if (!isDragging) {
+                if (autoRotate) {
+                    rotateCube(0.8 * params.rotationSpeed, 0.4 * params.rotationSpeed);
+                } else {
+                    rotVelocity.x *= 0.96;
+                    rotVelocity.y *= 0.96;
+                    if (Math.abs(rotVelocity.x) > 0.01 || Math.abs(rotVelocity.y) > 0.01) {
+                        rotateCube(rotVelocity.x, rotVelocity.y);
+                    }
+                }
+            }
+            // Full Fluid physics
+            updateFluid(1 / 60.0); // using fixed dt for stable physics
+            
+            // Update Rendering
+            for(let i=0; i<actualN; i++) {
+                let px = pos[i*3+0];
+                let py = pos[i*3+1];
+                let pz = pos[i*3+2];
+                
+                // CORE EFFECT: Quantize continuous positions to a discrete grid.
+                // This makes the particles snap, creating an illusion of 3D pixels lighting up.
+                let sx = Math.round(px / step) * step;
+                let sy = Math.round(py / step) * step;
+                let sz = Math.round(pz / step) * step;
+                
+                dummy.position.set(sx, sy, sz);
+                dummy.updateMatrix();
+                instancedMesh.setMatrixAt(i, dummy.matrix);
+            }
+            instancedMesh.instanceMatrix.needsUpdate = true;
+            
+            // Render Bloom Pipeline
+            composer.render();
+        }
+
+        animate();
+
+    </script>
+</body>
+</html>
